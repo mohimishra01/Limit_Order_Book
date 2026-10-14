@@ -26,7 +26,7 @@ struct Order {
     Side side;
     Price price;
     Quantity quantity;
-    string personName; 
+    UserId user_id;
 };
 
 struct PriceLevel {
@@ -38,8 +38,8 @@ struct PriceLevel {
 //--DATABASE CLASS--
 class OrderBook {
 public:
-    map<Price, PriceLevel, greater<Price>> bids_; 
-    map<Price, PriceLevel> asks_;                 
+    map<Price, PriceLevel, greater<Price>> bids_; // buy orders
+    map<Price, PriceLevel> asks_;    // sell orders              
     OrderId nextOrderId_ = 1;                     
 
 
