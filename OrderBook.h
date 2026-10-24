@@ -1,141 +1,135 @@
 #pragma once
 #include <iostream>
 #include <map>
+#include <unordered_map>
+#include <iterator>
 #include <list>
-#include <string>
-#include <iomanip>
+#include <iomanip> //(Input/Output Manipulators) is a C++ header used to format how numbers and text are printed on the terminal.
+#include "TradingAliases.h"
 
 using namespace std;
 
+// orderbook:-serve as In-Memory Database
 
-//  ALIASES 
-using Price = double;
-using Quantity = uint32_t;
-using OrderId = uint64_t;
-
-
-//  ENUM CLASSES 
-enum class Side { Buy, Sell };
-enum class OrderType { Limit, Market };
-
-
-// CORE  order STRUCTURE
+// Core Order Structure
 struct Order {
     OrderId id;
     OrderType type;
+    TimeInForce tif = TimeInForce::Day; // NEW: Default time-in-force is Day 
     Side side;
-    Price price;
-    Quantity quantity;
-    UserId user_id;
+    Price price;       // Stored in integer paise (e.g., Rs. 120.50 = 12050 paise)
+    Quantity quantity; // no. of shares either for buy or sell depends on ordertype
+    UserId user_id;    // Owner of the order
 };
 
+
+// Represents all resting orders at a specific price point (FIFO queue)
 struct PriceLevel {
     list<Order> orders;
     Quantity totalVolume = 0;
 };
 
 
-//--DATABASE CLASS--
+// Remembers WHERE a resting order sits, so it can be found and removed without searching
+struct OrderLocation {
+    Side side;                    // Buy -> bids, Sell -> asks
+    Price price;                  // which price level
+    PriceLevel* level;            // pointer to that level (map nodes never move)
+    list<Order>::iterator it;     // the order's own position inside the level's list
+};
+
+
+
+// In-Memory Order Book
 class OrderBook {
-public:
-    map<Price, PriceLevel, greater<Price>> bids_; // buy orders
-    map<Price, PriceLevel> asks_;    // sell orders              
-    OrderId nextOrderId_ = 1;                     
-
-
-    // waitlist/queue creating function
-    void addToWaitlist(Order order) {
-        if (order.side == Side::Buy) {
-            bids_[order.price].orders.push_back(order);
-            bids_[order.price].totalVolume += order.quantity;
-        } else {
-            asks_[order.price].orders.push_back(order);
-            asks_[order.price].totalVolume += order.quantity;
-        }
+private:
+    // Helper: Converts integer paise to decimal Rupees for display
+    double toRupees(Price paise) const {
+        return static_cast<double>(paise) / 100.0;
     }
 
-    void printMarketDepth(double currentLTP = 0.0) {
-        const string RESET = "\033[0m";
-        const string BOLD = "\033[1m";
-        const string GREEN = "\033[32m";
-        const string RED = "\033[31m";
-        const string BG_GREEN = "\033[42;37m";
-        const string BG_RED = "\033[41;37m";
-
-        double bestBid = bids_.empty() ? 0.0 : bids_.begin()->first;
-        double bestAsk = asks_.empty() ? 0.0 : asks_.begin()->first;
-        double spread = (bestBid > 0 && bestAsk > 0) ? (bestAsk - bestBid) : 0.0;
-
-        // 1. Top Header
-        cout << "\n" << BOLD << "Order BOOK " << RESET 
-             << setw(35) << "BEST BID" << setw(10) << "BEST ASK" << setw(10) << "SPREAD" << setw(10) << "LTP" << "\n";
+public:
+    // Price Priority: Bids sorted Highest-First, Asks sorted Lowest-First
+    map<Price, PriceLevel, greater<Price>> bids; // Buy orders
+    map<Price, PriceLevel> asks;                 // Sell orders
+    
+    // order ID -> where it sits (for O(1) cancel)
+    unordered_map<OrderId, OrderLocation> orderLookup;
+    
+    // Adds an unfulfilled Limit order to the resting waitlist and also fillup orderlookup table
+    void addToWaitlist(const Order& order) {
+        PriceLevel & level = (order.side == Side::Buy) ? bids[order.price] : asks[order.price];
+        level.orders.push_back(order);
+        level.totalVolume += order.quantity;
+        auto it=prev(level.orders.end());
         
-        cout << setw(50) << BOLD << fixed << setprecision(2) << bestBid 
-             << setw(10) << bestAsk 
-             << setw(10) << spread 
-             << setw(10) << currentLTP << RESET << "\n\n";
+        //filling up oderlookup map
+        orderLookup[order.id] = {order.side, order.price, &level, it};
+    }
 
-        // 2. Super Headers
-        cout << "-------------------------------------------------------\n";
-        cout << BG_GREEN << BOLD << setw(18) << "BUY (BIDS)" << setw(9) << "" << RESET;
-        cout << "|";
-        cout << BG_RED << BOLD << setw(19) << "SELL (ASKS)" << setw(9) << "" << RESET << "\n";
-        cout << "-------------------------------------------------------\n";
+    // Look up a resting order by ID (nullptr if it is not resting in the book)
+    const Order* findOrder(OrderId id) const {
+        auto it = orderLookup.find(id);
+        if (it == orderLookup.end()) return nullptr;
+        return &(*it->second.it);
+    }
 
-        // 3. Sub Headers (Changed to PERSONS)
-        cout << setw(8) << "PERSONS" << setw(8) << "QTY" << setw(10) << "PRICE  " << "|" 
-             << setw(10) << "  PERSONS" << setw(8) << "QTY" << setw(8) << "PRICE" << "\n";
-        cout << "-------------------------------------------------------\n";
+    // Remove a resting order by ID. Gives the removed order back so the caller can release its funds/shares.
+    bool cancelOrder(OrderId id, Order& removed) {
+        auto it = orderLookup.find(id);
+        if (it == orderLookup.end()) return false;
 
-        // 4. Data Iteration
-        auto bidIt = bids_.begin();
-        auto askIt = asks_.begin();
-        Quantity totalBuyQty = 0, totalSellQty = 0;
+        OrderLocation loc = it->second;
+        removed = *loc.it;
 
-        while (bidIt != bids_.end() || askIt != asks_.end()) {
-            
-            // --- BUY SIDE ---
-            if (bidIt != bids_.end()) {
-                // Number of persons is exactly the size of the list at this price
-                int personsCount = bidIt->second.orders.size(); 
-                Quantity qty = bidIt->second.totalVolume;
-                Price price = bidIt->first;
-                
-                cout << setw(8) << personsCount << setw(8) << qty;
-                cout << GREEN << BOLD << setw(10) << fixed << setprecision(2) << price << " " << RESET;
-                
-                totalBuyQty += qty;
-                bidIt++;
-            } else {
-                cout << setw(8) << "-" << setw(8) << "-" << setw(11) << "- ";
-            }
+        loc.level->totalVolume -= loc.it->quantity;
+        loc.level->orders.erase(loc.it);
 
-            cout << "|";
-
-           // --- SELL SIDE ---
-            if (askIt != asks_.end()) {
-                Price price = askIt->first;
-                Quantity qty = askIt->second.totalVolume;
-                // Number of persons is exactly the size of the list at this price
-                int personsCount = askIt->second.orders.size(); 
-                
-                // Naya Order: Pehle PERSONS, fir QTY, aur end mein PRICE
-                cout << " " << setw(7) << personsCount << setw(8) << qty;
-                cout << RED << BOLD << " " << setw(9) << fixed << setprecision(2) << price << RESET;
-                
-                totalSellQty += qty;
-                askIt++;
-            } else {
-                // Khali jagah ke '-' ko bhi naye column design ke hisaab se align kiya hai
-                cout << " " << setw(7) << "-" << setw(8) << "-" << setw(10) << "-";
-            }
-            cout << "\n";
+        // if that was the last order at this price, remove the empty level
+        if (loc.level->orders.empty()) {
+            if (loc.side == Side::Buy) bids.erase(loc.price);
+            else asks.erase(loc.price);
         }
 
-        // 5. Total Row
-        cout << "-------------------------------------------------------\n";
-        cout << BOLD << setw(8) << "TOTAL" << setw(8) << totalBuyQty << setw(10) << "" << " |" 
-             << setw(10) << "" << setw(8) << totalSellQty << setw(8) << "TOTAL" << RESET << "\n";
-        cout << "-------------------------------------------------------\n";
+        orderLookup.erase(it);
+        return true;
+    }
+
+    // Simple, clean terminal table for Order Book state
+    void printMarketDepth(Price currentLTP = 0) const {
+        cout << fixed << setprecision(2);                                               //iomanip
+        
+        cout << "\n=== ORDER BOOK (LTP: ";
+        if (currentLTP == 0) cout << "no trades yet";
+        else cout << "Rs. " << toRupees(currentLTP);
+            cout << ") ===\n";
+            cout << "--- SELL (ASKS) ---\n";
+        
+        if (asks.empty()) {
+            cout << "  [Empty]\n";
+        } 
+        else {
+            for (const auto& entry : asks) {
+                Price price = entry.first;
+                const PriceLevel& level = entry.second;
+                cout << "  Price: Rs. " << toRupees(price)
+                     << " | Qty: " << level.totalVolume
+                     << " | Orders: " << level.orders.size() << "\n";
+            }
+        }
+
+        cout << "--- BUY (BIDS) ---\n";
+        if (bids.empty()) {
+            cout << "  [Empty]\n";
+        } else {
+            for (const auto& entry : bids) {
+                Price price = entry.first;
+                const PriceLevel& level = entry.second;
+                cout << "  Price: Rs. " << toRupees(price)
+                     << " | Qty: " << level.totalVolume
+                     << " | Orders: " << level.orders.size() << "\n";
+            }
+        }
+        cout << "=====================================\n";
     }
 };

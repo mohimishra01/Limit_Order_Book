@@ -1,135 +1,331 @@
 #pragma once
+#include <iostream>
+#include <limits>
+#include <iomanip>
+#include <algorithm>
+#include "TradingAliases.h"
 #include "OrderBook.h"
-#include "UserManager.h" // NEW: User balance aur mutex locks ke liye
+#include "UserManager.h"
+
+using namespace std;
 
 class TradeEngine {
 private:
-    OrderBook& book_;       // OrderBook database ka reference
-    UserManager& user_mgr_; // Bank/Wallet manager ka reference
-    double ltp_ = 0.0;      // Last Traded Price
+    OrderBook& book;       // OrderBook database ka reference
+    UserManager& user_mgr; // Bank/Wallet manager ka reference
+    Price ltp = 0;      // Last Traded Price
+    
+     // Helper: Converts paise to Rupees for clean console output
+    double toRupees(Price paise) const {
+        return static_cast<double>(paise) / 100.0;
+    }
 
-public:
-    // Constructor: Book aur UserManager dono ko engine se link kar diya
-    TradeEngine(OrderBook& book, UserManager& user_mgr) 
-        : book_(book), user_mgr_(user_mgr) {}
+    // Safe multiplication (Price * Quantity) to prevent 64-bit integer overflow (Roadmap 3.4)
+    bool calculateNotional(Price price, Quantity quantity, Money& result) const {
+        if (price <= 0 || quantity == 0) {
+            return false;
+        }
+        if (quantity > static_cast<Quantity>(numeric_limits<Money>::max() / price)) {
+            return false;
+        }
+        result = price * static_cast<Money>(quantity);
+        return true;
+    }
+    // Checks if an FOK order can be 100% filled right now (Read-Only)
+    bool canFillCompletely(UserId u_id, Side side, OrderType type, Price limitPrice, Quantity qty, Money& totalCost) const {
+        Quantity remaining = qty;
+        totalCost = 0;
 
-    double getLTP() { return ltp_; }
+        if (side == Side::Buy) {
+            // Look at SELLERS (asks), cheapest first
+            for (auto const& level : book.asks) {
+                Price askPrice = level.first;
+                //market orders are break proof since they don't have limtprice
+                if (type == OrderType::Limit && askPrice > limitPrice) break; // Seller too expensive
 
-    // Har naye order par yeh function call hoga
-    void processOrder(UserId u_id, Side side, OrderType type, Price limitPrice, Quantity qty) {
+                for (auto const& order : level.second.orders) {
+                    if (order.user_id == u_id) return false; // Self-trade prevention
+
+                    Quantity take = min(remaining, order.quantity);
+                    Money cost = 0;
+                
+                    // Calculate cost and prevent overflow
+                    if (!calculateNotional(askPrice, take, cost)) return false;
+                    if (totalCost > numeric_limits<Money>::max() - cost) return false; 
+
+                    totalCost += cost;
+                    remaining -= take;
+
+                    if (remaining == 0) return true; // Got all shares!
+                }
+            }
+        } 
+        else {
+            // Look at BUYERS (bids), highest first
+            for (auto const& level : book.bids) {
+                Price bidPrice = level.first;
+
+                //market orders are break proof since they don't have limtprice
+                if (type == OrderType::Limit && bidPrice < limitPrice) break; // Buyer too cheap
+
+                for (auto const& order : level.second.orders) {
+                    if (order.user_id == u_id) return false; // Self-trade prevention
+
+                    Quantity take = min(remaining, order.quantity);
+                    remaining -= take;
+
+                    if (remaining == 0) return true; // Got all shares!
+                }
+            }
+        }
         
-        // --- STEP 0: PRE-TRADE RISK CHECK (Overbooking Prevention) ---
-        // Agar Buy Limit order hai, toh order book mein jane se pehle paisa lock karo
-        if (side == Side::Buy && type == OrderType::Limit) {
-            double required_funds = limitPrice * qty;
-            if (!user_mgr_.lockFunds(u_id, required_funds)) {
-                return; // Insufficient funds! Order yahin se reject ho gaya.
+        return false; // Not enough shares found
+    }
+
+   
+public:
+    
+    // it cancels order resting in orderbook
+    void cancelOrder(UserId u_id, OrderId order_id) {
+        const Order* found = book.findOrder(order_id);
+        if (found == nullptr) {
+            cout << "[CANCEL REJECTED] Order #" << order_id << " not found (already filled or cancelled).\n";
+            return;
+        }
+        if (found->user_id != u_id) {
+            cout << "[CANCEL REJECTED] Order #" << order_id << " does not belong to User " << u_id << ".\n";
+            return;
+        }
+
+        Order removed{};
+        if (!book.cancelOrder(order_id, removed)) return;
+
+        // Give back whatever was still reserved for the remaining quantity
+        if (removed.side == Side::Buy) {
+            Money unspent = 0;
+            if (calculateNotional(removed.price, removed.quantity, unspent)) {
+                user_mgr.unlockFunds(removed.user_id, unspent);
+            }
+        } else {
+            user_mgr.unlockShares(removed.user_id, removed.quantity);
+        }
+
+        cout << "[CANCELLED] User " << u_id << "'s order #" << order_id
+             << " (" << removed.quantity << " shares) cancelled by user.\n";
+    }
+    
+    
+    // Constructor: Book aur UserManager dono ko engine se link kar diya
+    TradeEngine(OrderBook& bookRef, UserManager& userMgrRef) 
+        : book(bookRef), user_mgr(userMgrRef) {}
+
+    Price getLTP() const { return ltp; }
+
+    // Main entry point for every incoming order
+    void processOrder(OrderId order_id, UserId u_id, Side side, OrderType type, TimeInForce tif, Price limitPrice, Quantity qty) {
+        
+        // --- STEP 0: Risk Manager system :"Fail-Fast / Early Exit" ---
+        if (qty == 0) {
+            cout << "[REJECTED] Order quantity cannot be zero.\n";
+            return;
+        }
+
+        if (type == OrderType::Limit && limitPrice <= 0) {
+            cout << "[REJECTED] Limit price must be positive.\n";
+            return;
+        }
+ 
+
+        // 0.1: LIQUIDITY VALIDATION (FOK orders ONLY):-Verify if the entire quantity can be filled completely or not
+        Money totalCost = 0;  
+        if (tif == TimeInForce::FOK) {  
+            // canFillCompletely will populate totalCost with the actual execution cost
+            if (!canFillCompletely(u_id, side, type, limitPrice, qty, totalCost)) {
+                cout << "[REJECTED] FOK Order rejected: cannot be fully filled (low liquidity or self-trade).\n";
+                return;
+            }  
+        } 
+        //0.2: early check 
+        if(side==Side::Buy){
+
+            // Limit Buys (Day, IOC, FOK) check for early exit
+            if (type == OrderType::Limit) {
+                Money requiredFunds = 0;
+                if (!calculateNotional(limitPrice, qty, requiredFunds) || !user_mgr.lockFunds(u_id, requiredFunds)) {
+                    cout << "[REJECTED] Buy Limit Order rejected: overflow or insufficient funds.\n";
+                    return;
+                }
+            }
+            // For Buy Market FOK: Lock the exact totalCost calculated by canFillCompletely!
+            else if (type == OrderType::Market && tif==TimeInForce::FOK  && !user_mgr.lockFunds(u_id, totalCost)) {
+                cout << "[REJECTED] FOK Market Buy rejected: insufficient funds for full fill.\n";
+                return;
+            }
+
+        }
+        // Lock Shares for Any Sell Order (Limit or Market) -> any tif (Day, FOK,IOC)
+        else if (side == Side::Sell) {
+            // Selling is simple: We only need to lock the shares. OrderType and TIF don't change this fact.
+            if (!user_mgr.lockShares(u_id, qty)) {
+                cout << "[REJECTED] Sell Order rejected: insufficient shares in inventory.\n";
+                return;
             }
         }
 
+
         // --- STEP 1: CREATE NEW ORDER ---
-        Order newOrder = {book_.nextOrderId_++, type, side, limitPrice, qty, u_id};
+        Order newOrder = {order_id, type, tif, side, limitPrice, qty, u_id};
         
+        cout << fixed << setprecision(2);
         cout << "\n>>> [NEW ORDER] User " << u_id << " wants to " 
              << (side == Side::Buy ? "BUY " : "SELL ") << qty << " shares";
-        if (type == OrderType::Limit) cout << " at max price " << limitPrice << "\n";
-        else cout << " at MARKET price!\n";
+        if (type == OrderType::Limit) cout << " at Rs. " << toRupees(limitPrice);
+        else cout << " at MARKET price";
+        cout << " [TIF: " << (tif == TimeInForce::Day ? "DAY" : (tif == TimeInForce::IOC ? "IOC" : "FOK")) << "]\n";
+        
+        bool selfTradeBlocked = false;
 
-        // --- STEP 2: BUY SIDE MATCHING LOGIC ---
+
+        // --- STEP 2: BUY SIDE MATCHING & SETTLEMENT (Phase 5) ---
         if (side == Side::Buy) {
-            while (newOrder.quantity > 0 && !book_.asks_.empty()) {
-                auto bestAsk = book_.asks_.begin();
-                Price sellerPrice = bestAsk->first; // Sabse sasta seller price
 
-                // Limit Check: Agar seller buyer ke limit price se mehenga hai, toh ruk jao
-                if (newOrder.type == OrderType::Limit && newOrder.price < sellerPrice) {
-                    break; 
-                }
+            while (newOrder.quantity > 0 && !book.asks.empty()) {
+                auto bestAsk = book.asks.begin();
+                Price sellerPrice = bestAsk->first; // Lowest available ask price
+
+                // Stop if Limit Buy price is lower than the cheapest Seller
+                if (newOrder.type == OrderType::Limit && newOrder.price < sellerPrice) break; 
 
                 list<Order>& sellerList = bestAsk->second.orders;
-                Order& topSeller = sellerList.front(); // FIFO: Jo seller pehle aaya
+                Order& topSeller = sellerList.front(); // FIFO time priority
+                if (topSeller.user_id == newOrder.user_id){
+                   cout << "[SELF-TRADE PREVENTED] User " << u_id << " would trade with own resting order.\n";
+                   selfTradeBlocked = true;  
+                   break;
+                }
                 Quantity tradeQty = min(newOrder.quantity, topSeller.quantity);
-                double tradeCost = tradeQty * sellerPrice;
+                
+                Money tradeCost = 0;
+                if (!calculateNotional(sellerPrice, tradeQty, tradeCost)) break;
 
-                // Market Buy Risk Check: Market order mein paisa pehle lock nahi hua tha, toh abhi check karo
-                if (newOrder.type == OrderType::Market) {
-                    if (!user_mgr_.lockFunds(u_id, tradeCost)) {
-                        cout << "[CANCELLED] Market Buy failed for User " << u_id << " (Insufficient funds).\n";
-                        newOrder.quantity = 0; // Order aage process mat karo
+                // lock funds for market order(day and ioc only fok is already done) bcz in market orders the price is not pre set by user so the best available price is first need to loack funds
+                if (newOrder.type == OrderType::Market && newOrder.tif != TimeInForce::FOK){
+                    if (!user_mgr.lockFunds(u_id, tradeCost)) {
+                        cout << "[CANCELLED] Market Buy partial/full cancel for User " << u_id << " (Insufficient funds).\n";
+                        newOrder.quantity = 0;
                         break;
                     }
                 }
-
-                // --- TRADE EXECUTION ---
-                ltp_ = sellerPrice;
-                cout << "\033[1;32m[TRADE EXECUTED] " << tradeQty << " shares @ Rs." 
-                     << ltp_ << " (User " << newOrder.user_id << " bought from User " 
-                     << topSeller.user_id << ")\033[0m\n";
-
-                // Funds Settlement: Locked funds se actual trade cost kaat lo
-                user_mgr_.commitTrade(newOrder.user_id, tradeCost);
-
-                // Price Improvement: Agar saste mein sauda hua, toh bacha hua locked paisa wapas unlock karo
+                
+                // --- SETTLEMENT (one atomic call) ---
+                // Price improvement: a Limit Buyer who pays less than their limit gets the difference back
+                Money refund = 0;
                 if (newOrder.type == OrderType::Limit && newOrder.price > sellerPrice) {
-                    double saved_funds = (newOrder.price - sellerPrice) * tradeQty;
-                    user_mgr_.unlockFunds(newOrder.user_id, saved_funds);
+                    refund = (newOrder.price - sellerPrice) * static_cast<Money>(tradeQty);
                 }
 
-                // Quantities update karo
+                if (!user_mgr.settleTrade(newOrder.user_id, topSeller.user_id, tradeCost, tradeQty, refund)) {
+                    cout << "[ERROR] Settlement failed, trade skipped.\n";
+                    
+                    // Market Day/IOC locked this fund for each seller match so if that trade failed need to relese at that moment only
+                    if (newOrder.type == OrderType::Market && newOrder.tif != TimeInForce::FOK) {
+                        user_mgr.unlockFunds(u_id, tradeCost);
+                    }
+                    break;
+                }
+
+                ltp = sellerPrice;
+                
+                cout << "[TRADE EXECUTED] " << tradeQty << " shares @ Rs. " << toRupees(ltp)
+                     << " (Buyer: User " << newOrder.user_id << ", Seller: User " << topSeller.user_id << ")\n";
+
+                // Update quantities
                 newOrder.quantity -= tradeQty;
                 topSeller.quantity -= tradeQty;
                 bestAsk->second.totalVolume -= tradeQty;
 
-                // Memory Cleanup: Order ya price level khatam ho gaya toh delete karo
-                if (topSeller.quantity == 0) sellerList.pop_front();
-                if (sellerList.empty()) book_.asks_.erase(bestAsk);
+                // Remove filled orders from list & orderlookup table
+                if (topSeller.quantity == 0){
+                    // filled/executed orders must be removed from the orderlookup table.
+                    book.orderLookup.erase(topSeller.id);
+                    sellerList.pop_front();
+                }
+                if (sellerList.empty()) book.asks.erase(bestAsk);
             }
-        } 
-        // --- STEP 3: SELL SIDE MATCHING LOGIC ---
+        }
+        // --- STEP 3: SELL SIDE MATCHING & SETTLEMENT (Phase 5) ---
         else {
-            while (newOrder.quantity > 0 && !book_.bids_.empty()) {
-                auto bestBid = book_.bids_.begin();
-                Price buyerPrice = bestBid->first; // Sabse mehenga buyer price
+            while (newOrder.quantity > 0 && !book.bids.empty()) {
+                auto bestBid = book.bids.begin();
+                Price buyerPrice = bestBid->first; // Highest available bid price
 
-                // Limit Check: Agar buyer seller ke limit price se sasta maang raha hai, toh ruk jao
+                // Stop if Limit Sell price is higher than the highest Buyer
                 if (newOrder.type == OrderType::Limit && newOrder.price > buyerPrice) {
                     break;
                 }
 
                 list<Order>& buyerList = bestBid->second.orders;
                 Order& topBuyer = buyerList.front();
+                if (topBuyer.user_id == newOrder.user_id){
+                    cout << "[SELF-TRADE PREVENTED] User " << u_id << " would trade with own resting order.\n";
+                    selfTradeBlocked = true;
+                    break;
+                }
                 Quantity tradeQty = min(newOrder.quantity, topBuyer.quantity);
-                double tradeCost = tradeQty * buyerPrice;
 
-                // --- TRADE EXECUTION ---
-                ltp_ = buyerPrice;
-                cout << "\033[1;31m[TRADE EXECUTED] " << tradeQty << " shares @ Rs." 
-                     << ltp_ << " (User " << newOrder.user_id << " sold to User " 
-                     << topBuyer.user_id << ")\033[0m\n";
+                Money tradeCost = 0;
+                if (!calculateNotional(buyerPrice, tradeQty, tradeCost)) {
+                    break;
+                }
 
-                // Buyer ka paisa (jo waitlist mein aate waqt lock hua tha) ab permanently kaat lo
-                user_mgr_.commitTrade(topBuyer.user_id, tradeCost);
+                // --- SETTLEMENT (one atomic call) ---
+                // Resting buyer trades at their own limit price, so there is never a refund here
+                if (!user_mgr.settleTrade(topBuyer.user_id, newOrder.user_id, tradeCost, tradeQty, 0)) {
+                    cout << "[ERROR] Settlement failed, trade skipped.\n";
+                    break;
+                }
+
+                ltp = buyerPrice;
+                cout << "[TRADE EXECUTED] " << tradeQty << " shares @ Rs. " << toRupees(ltp)
+                     << " (Seller: User " << newOrder.user_id << ", Buyer: User " << topBuyer.user_id << ")\n";
 
                 newOrder.quantity -= tradeQty;
                 topBuyer.quantity -= tradeQty;
                 bestBid->second.totalVolume -= tradeQty;
 
-                if (topBuyer.quantity == 0) buyerList.pop_front();
-                if (buyerList.empty()) book_.bids_.erase(bestBid);
+                // remove the executed orders from the list & orderlookup table
+                if (topBuyer.quantity == 0){
+                    // filled/executed orders must be removed from the orderlookup table as they executed.
+                    book.orderLookup.erase(topBuyer.id);
+                    buyerList.pop_front(); 
+                } 
+                if (buyerList.empty()) book.bids.erase(bestBid);
             }
         }
-
-        // --- STEP 4: HANDLE REMAINING QUANTITY ---
+        
+       // --- STEP 4: HANDLE REMAINING UNFILLED QUANTITY ---
         if (newOrder.quantity > 0) {
-            if (newOrder.type == OrderType::Limit) {
-                // Limit order hai toh waitlist mein daal do (Paisa already locked hai Step 0 mein)
-                book_.addToWaitlist(newOrder);
+            // Only Day orders are allowed to rest in the book and should not be selftrade case 
+            //Market Orders ko KABHI bhi waitlist mein nahi daala jata.
+
+            if (!selfTradeBlocked && newOrder.tif == TimeInForce::Day && newOrder.type == OrderType::Limit) {
+                book.addToWaitlist(newOrder);
                 cout << "[WAITLIST] User " << newOrder.user_id << "'s remaining " 
-                     << newOrder.quantity << " shares added to book.\n";
-            } else {
-                // Market order hai aur liquidity khatam ho gayi, toh cancel kardo
-                cout << "[CANCELLED] Market order for User " << newOrder.user_id 
-                     << ". Remaining " << newOrder.quantity << " shares cancelled (No liquidity).\n";
+                     << newOrder.quantity<< " shares added to book. (Order ID: " << newOrder.id << ")\n";
+            } 
+            else {
+                // Limit Buy: cash was reserved for the FULL quantity at its limit price
+                if (newOrder.side == Side::Buy && newOrder.type == OrderType::Limit) {
+                    Money unspentFunds = 0;
+                    calculateNotional(newOrder.price, newOrder.quantity, unspentFunds);
+                    user_mgr.unlockFunds(newOrder.user_id, unspentFunds);
+                }
+                // Any Sell (Limit or Market): shares were reserved for the FULL quantity
+                if (newOrder.side == Side::Sell) {
+                    user_mgr.unlockShares(newOrder.user_id, newOrder.quantity);
+                }
+                cout << "[CANCELLED] Unfilled quantity (" << newOrder.quantity << " shares) cancelled"
+                     << (selfTradeBlocked ? " due to self-trade prevention.\n" : " due to TIF rules.\n");
             }
         }
     }
