@@ -7,6 +7,8 @@
 #include <thread>
 #include <queue>
 #include <mutex>
+#include <fstream>
+#include <string>
 #include <condition_variable>
 #include <atomic> // NEW: For hardware-level thread-safe counting
 
@@ -30,8 +32,9 @@ mutex queueMutex;                 // Protects the queue from concurrent access c
 condition_variable cv;           // Wakes up the engine thread when a new order arrives
 bool isEngineRunning = true;
 
-// lock-free counter for Order IDs. 
-atomic<OrderId> order_id_counter{1};
+ofstream journal;             // declared only, file not opened yet
+ 
+atomic<OrderId> order_id_counter{1};        // lock-free counter for Order IDs
 
 
 // CALLED BY INGESTION THREAD FUNCTION (PRODUCER) THROUGH runTradingBot: Pushes cancel request to the ORDER queue
@@ -42,6 +45,11 @@ void submitCancel(UserId u_id, OrderId target_order_id) {
         req.isCancel = true;
         req.u_id = u_id;
         req.orderId = target_order_id;
+
+        // journaling  the request BEFORE storing in orderqueue, and flush right away
+        journal << 1 << ' ' << target_order_id << ' ' << u_id << " 0 0 0 0 0\n";
+        journal.flush();
+
         orderQueue.push(req);
     }
     cv.notify_one(); 
@@ -57,6 +65,12 @@ OrderId submitOrder(UserId u_id, Side side, OrderType type, TimeInForce tif, dou
 
     {
         lock_guard<mutex> lock(queueMutex); // lock_guard is fine here because we don't need manual unlocking
+        
+        // journaling  the request BEFORE storing in orderqueue, and flush right away
+        journal << 0 << ' ' << order_id << ' ' << u_id << ' ' << (int)side << ' '
+                << (int)type << ' ' << (int)tif << ' ' << priceInPaise << ' ' << qty << '\n';
+        journal.flush();
+        
         orderQueue.push({order_id, u_id, side, type, tif, priceInPaise, qty});
     }
     cv.notify_one(); // Wake up the processing thread
@@ -75,7 +89,7 @@ void ingestionWorker(const vector<UserId>& buyerPool, const vector<UserId>& sell
 }
 
 // 2. CONSUMER thread function (CONSUMER):  running the TradeEngine continuously
-void engineWorker(TradeEngine& engine) {
+void engineWorker(TradeEngine& engine){
     while (true) {
         OrderRequest req;
         {
@@ -89,9 +103,7 @@ void engineWorker(TradeEngine& engine) {
 
             req = orderQueue.front();
             orderQueue.pop();
-        } // Lock is automatically released here so ingestion thread can push new orders concurrently!
-
-
+        } // Lock is automatically released here so ingestion thread can push new orders concurrently.
 
         // EVENT ROUTER: Single-Writer Principle
         if (req.isCancel) {
@@ -103,8 +115,22 @@ void engineWorker(TradeEngine& engine) {
     }
 }
 
+// recovery function
+void replayJournal(TradeEngine& engine, const string& file) {
+    ifstream in(file);
+    int c, s, t, f; OrderId id; UserId u; Price p; Quantity q;
+    while (in >> c >> id >> u >> s >> t >> f >> p >> q) {
+        if (c) engine.cancelOrder(u, id);
+        else engine.processOrder(id, u, (Side)s, (OrderType)t, (TimeInForce)f, p, q);
+    }
+}
 
-int main() {
+
+//Lets the program receive command-line arguments,
+int main(int argc, char* argv[]) {
+
+    // argc is the count of words.
+    // argv[] is the array of the words themselves.
     OrderBook book;
     UserManager userMgr;
     TradeEngine engine(book, userMgr);
@@ -121,6 +147,16 @@ int main() {
         userMgr.addUser("Charlie_Seller", 0, 1000),    // 1,000 shares inventory
         userMgr.addUser("Diana_Seller",   0, 1000)     // 1,000 shares inventory
     };
+
+
+    // calls recovery function on rebuilds market depth
+    if (argc > 1 && string(argv[1]) == "replay") {
+        replayJournal(engine, "journal.log");
+        book.printMarketDepth(engine.getLTP());
+        return 0;
+    }
+
+    journal.open("journal.log", ios::app); //opened for a normal run to append new records to the existing history.
 
 
 //-------------THREADS---------------------------
