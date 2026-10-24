@@ -156,7 +156,7 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    journal.open("journal.log", ios::app); //opened for a normal run to append new records to the existing history.
+    journal.open("journal.log"); //opened for a normal run to append new records to the existing history.
 
 
 //-------------THREADS---------------------------
