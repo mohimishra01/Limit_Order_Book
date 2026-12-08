@@ -16,7 +16,6 @@ A multi-threaded, in-memory **limit order book and matching engine** in C++17. T
 10. [Journal and Replay](#journal-and-replay)
 11. [Built-in Simulation](#built-in-simulation)
 12. [Project Structure](#project-structure)
-13. [Known Limitations](#known-limitations)
 
 ---
 
@@ -378,11 +377,3 @@ Thread scheduling is not fixed, so exact trades can differ between runs. Use rep
 `journal.log` is created at runtime.
 
 ---
-
-## Known Limitations
-
-- **The journal is truncated on every normal run** (`journal.open("journal.log")` has no append flag) and the order-ID counter restarts at 1, so the journal describes only the latest run.
-- **Replay assumes the same starting state:** the four sample users are hard-coded and not persisted.
-- **Durability is best-effort:** the journal is flushed per request but never `fsync`ed.
-- **No external interface:** no network API, GUI or interactive CLI; orders come from the built-in bots.
-- **Not a production system:** no fees, stop orders, order amendment, multiple instruments or persisted balances.
