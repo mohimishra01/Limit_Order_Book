@@ -39,7 +39,7 @@ Requires a C++17 compiler (GCC, Clang or MSVC). No external libraries.
 
 ```bash
 # Compile
-g++ -std=c++17 -O2 -pthread main.cpp -o orderbook
+g++ -std=c++17 -O2 -pthread src/main.cpp -o orderbook
 
 # Run the simulation (writes journal.log, prints the final order book)
 ./orderbook
@@ -364,13 +364,15 @@ Thread scheduling is not fixed, so exact trades can differ between runs. Use rep
 ## Project Structure
 
 ```text
-.
-├── main.cpp
-├── TradingAliases.h
-├── OrderBook.h
-├── TradeEngine.h
-├── UserManager.h
-├── OrderGenerator.h
+Limit_Order_Book/
+├── src/
+│   ├── main.cpp
+│   ├── TradingAliases.h
+│   ├── OrderBook.h
+│   ├── TradeEngine.h
+│   ├── UserManager.h
+│   └── OrderGenerator.h
+├── .gitignore
 └── README.md
 ```
 
